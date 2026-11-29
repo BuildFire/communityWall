@@ -1,14 +1,14 @@
-// members: the people who follow a wall, found from both sides.
+// members: the people who follow a wall. People join from the app, as themselves, so no operation adds one.
 const call = (operation, parameters) => new Promise((resolve, reject) =>
   contract.invoke(operation, parameters, (error, result) => (error ? reject(error) : resolve(result))));
+const aPage = (page) => jasmine.objectContaining({ members: jasmine.any(Array), total: jasmine.any(Number), page, hasMore: jasmine.any(Boolean) });
 
 contract.describe('searchMembers', () => {
-  it("lists the main wall's members", async () => {
-    expect(await call('searchMembers', {})).toEqual(jasmine.objectContaining({ members: jasmine.any(Array) }));
+  it("shows the main wall's members", async () => {
+    expect(await call('searchMembers', {})).toEqual(aPage(0));
   });
 
-  it("lists a wall's members by name and page", async () => {
-    const parameters = { wallId: 'PreWall', name: `PreMember${contract.host}`, page: 0, pageSize: 50 };
-    expect(await call('searchMembers', parameters)).toEqual(jasmine.objectContaining({ members: jasmine.any(Array) }));
+  it("shows a wall's members with a name, a page at a time", async () => {
+    expect(await call('searchMembers', { wallId: `Pre wall (${contract.host})`, name: 'Pre', page: 0, pageSize: 20 })).toEqual(aPage(0));
   });
 });
