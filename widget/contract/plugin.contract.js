@@ -21,7 +21,7 @@
  *
  * `buildfire` is resolved as a global: in the widget/control hosts it comes from the injected SDK, and on the server the headless SDK provides it. `widgetContract`, `controlContract` and `frameId` are assigned as implicit globals for the same reason — the consumer reaches them without importing this file. The widget frame (widget/contract.html) and the server dispatch to widgetContract; the control panel's frame (control/contract.html) loads this same file and dispatches to controlContract.
  *
- * Every function is Node-style: callback(error, result), invoked exactly once, never with both error and result populated. Invalid input is reported through the callback rather than thrown synchronously.
+ * Every function is Node-style: callback(error, result), invoked exactly once, never with both error and result populated. Invalid input is reported through the callback rather than thrown synchronously, and every refusal is a contractError(CODES.<code>, message): the caller gets it as a ContractOperationInvokeError carrying that code.
  *
  * Every option a function reads here must be declared in that operation's `parameters` block, or a caller cannot pass it: the MCP server refuses any param the contract does not declare.
  */
@@ -32,6 +32,27 @@ const SETTINGS_TAG = 'Social'; // datastore: the settings document, under appSet
 const LABELS_TAG = 'languages'; // datastore: the Languages tab's labels
 const FEED_POSTS_TAG = 'posts'; // appData: the Community Feed's copy of a wall post
 const MAX_PAGE_SIZE = 50; // the most records one search returns
+
+// The codes a caller gets with a refusal (ContractOperationInvokeError.CODES in the SDK's buildfire.js). The literal
+// copy is for an older SDK without the class; its values never change.
+const CODES = (typeof ContractOperationInvokeError === 'function' && ContractOperationInvokeError.CODES) || {
+  NOT_FOUND: 'notFound', VALIDATION: 'validation', NOT_SUPPORTED: 'notSupported', NOT_ALLOWED: 'notAllowed',
+  UNAUTHENTICATED: 'unauthenticated', ALREADY_EXISTS: 'alreadyExists', CONFLICT: 'conflict', LIMIT_EXCEEDED: 'limitExceeded',
+  CANCELLED: 'cancelled', TIMEOUT: 'timeout', NOT_AVAILABLE: 'notAvailable', NETWORK: 'network', INTERNAL: 'internal'
+};
+
+/**
+ * A refusal, with the code the caller branches on. A ContractOperationInvokeError where the SDK has the class; on an older
+ * SDK (or a headless one without it) an Error carrying the same code, which a newer SDK on the caller's side still reads.
+ * @param {string} code - one of CODES
+ * @param {string} message - what was refused and why, naming the parameter or the text the caller passed
+ */
+const contractError = (code, message) => {
+  if (typeof ContractOperationInvokeError === 'function') return new ContractOperationInvokeError({ code, message });
+  const error = new Error(message);
+  error.code = code;
+  return error;
+};
 
 // Mirrors widget/assets/js/shared/stringsConfig.js: every label the Languages tab edits, in its order.
 const LABEL_SECTIONS = [
@@ -121,27 +142,65 @@ const requireStringParams = (options, names, callback) => {
     throw new TypeError('callback must be a function');
   }
   if (options === null || typeof options !== 'object') {
-    callback(new Error('options must be an object'), undefined);
+    callback(contractError(CODES.VALIDATION, 'options must be an object'), undefined);
     return false;
   }
   const missing = names.find((name) => typeof options[name] !== 'string' || !options[name]);
   if (missing) {
-    callback(new Error(`Missing required parameter: ${missing}`), undefined);
+    callback(contractError(CODES.VALIDATION, `Missing required parameter: ${missing}`), undefined);
     return false;
   }
   return true;
 };
 
 /**
- * The first problem with the optional options, or null. Text options may be empty (an empty wall id is the main wall); user options must be a non-empty id or email.
+ * The first problem with the optional text options, or null. They may be empty (an empty wall id is the main wall).
  */
-const checkOptional = (options, { texts = [], users = [] }) => {
+const checkOptional = (options, { texts = [] }) => {
   const badText = texts.find((name) => options[name] !== undefined && typeof options[name] !== 'string');
   if (badText) return `${badText} must be text`;
-  const badUser = users.find((name) => options[name] !== undefined && (typeof options[name] !== 'string' || !options[name]));
-  if (badUser) return `${badUser} must be a user id or an email`;
   return null;
 };
+
+// What each list type holds, for checking its entries and naming them in a message.
+const LIST_ENTRIES = {
+  user: { noun: 'app user', valid: (entry) => typeof entry === 'string' && !!entry.trim() },   // id or email
+  action: { noun: 'action item', valid: (entry) => !!entry && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.action === 'string' && !!entry.action }
+};
+
+// The SDK dialog options an action param leaves out: every param here declares all of its options, so these only fill in.
+const ACTION_DIALOG_DEFAULTS = { showIcon: true, allowNoAction: true, removePurchase: false, removePushNotifications: false };
+
+/**
+ * A user or action param, checked against its declared count. These types are declared and sent as lists, even for a single value. A single value on its own (a user id or email, one action item object) is still accepted as a one-item list: callers written before the list rule send it that way, and they keep working.
+ * An action param's entries are also checked against its declared dialogOptions, as its picker would have offered them.
+ * @param {*} value - the param as passed
+ * @param {{ name: string, type: 'user'|'action', minValue: number, maxValue?: number, dialogOptions?: object }} declared - exactly as declared
+ * @returns {{ list?: Array, error?: string }}
+ */
+const readList = (value, { name, type, minValue, maxValue, dialogOptions }) => {
+  const { noun, valid } = LIST_ENTRIES[type];
+  const range = maxValue === undefined ? `at least ${minValue}`
+    : (minValue === maxValue ? `exactly ${minValue}` : (minValue === 0 ? `up to ${maxValue}` : `${minValue} to ${maxValue}`));
+  // backward compatible: a single value is the older way of sending one entry
+  if (!Array.isArray(value)) value = (value === undefined || value === null || value === '') ? [] : [value];
+  if (value.length < minValue || (maxValue !== undefined && value.length > maxValue)) {
+    return { error: `${name} must hold ${range} ${noun}${maxValue === 1 ? '' : 's'}; got ${value.length}` };
+  }
+  if (!value.every(valid)) return { error: `${name} must contain only ${noun}s` };
+  if (type === 'action' && dialogOptions) {
+    const options = { ...ACTION_DIALOG_DEFAULTS, ...dialogOptions };
+    const refused = value.find((item) => (item.action === 'noAction' && !options.allowNoAction)
+      || (item.action === 'purchase' && options.removePurchase)
+      || (item.action === 'sendPushNotification' && options.removePushNotifications));
+    if (refused) return { error: `${name} does not allow a "${refused.action}" action item` };
+  }
+  return { list: value };
+};
+
+// How each user param is declared in plugin.contract.json; readList is given exactly these numbers.
+const POSTED_BY = { name: 'userId', type: 'user', minValue: 0 };
+const ONE_AUTHOR = { name: 'userId', type: 'user', minValue: 0, maxValue: 1 };
 
 /**
  * The page and page size asked for, within the store's limit of 50 records a search.
@@ -240,20 +299,30 @@ const tellWidget = (message) => {
 };
 
 /**
- * The app user a caller named, by id or by email. An email is recognized by its @ and looked up in the app's users.
- * @param {string|undefined} value
- * @param {function(Error=, string=)} callback - (error, user id, or undefined when none was given)
+ * The app users a caller named, each by id or by email. An email is recognized by its @; all of them are looked up in the app's users in one call, which takes a list of emails.
+ * @param {string[]} values - as readList returned them
+ * @param {function(Error=, string[]=)} callback - (error, user ids, or undefined when none was given, so nothing is narrowed)
  */
-const resolveUserId = (value, callback) => {
-  if (value === undefined) return callback(null, undefined);
-  if (value.indexOf('@') < 0) return callback(null, value);
-  buildfire.auth.getUsersByEmail({ emails: [value] }, (err, users) => {
+const resolveUserIds = (values, callback) => {
+  if (!values.length) return callback(null, undefined);
+  const emails = values.filter((value) => value.indexOf('@') >= 0);
+  if (!emails.length) return callback(null, values);
+  buildfire.auth.getUsersByEmail({ emails }, (err, users) => {
     if (err) return callback(err, undefined);
-    const list = Array.isArray(users) ? users : ((users && users.result) || []);
-    const user = list.find((u) => u && typeof u.email === 'string' && u.email.toLowerCase() === value.toLowerCase()) || list[0];
-    const id = user && (user._id || user.userId);
-    if (!id) return callback(new Error(`No app user has the email "${value}"`), undefined);
-    callback(null, id);
+    const list = (Array.isArray(users) ? users : ((users && users.result) || [])).filter(Boolean);
+    const ids = [];
+    for (const value of values) {
+      if (value.indexOf('@') < 0) {
+        ids.push(value);
+        continue;
+      }
+      const user = list.find((u) => typeof u.email === 'string' && u.email.toLowerCase() === value.toLowerCase())
+        || (emails.length === 1 ? list[0] : undefined);
+      const id = user && (user._id || user.userId);
+      if (!id) return callback(contractError(CODES.NOT_FOUND, `No app user has the email "${value}"`), undefined);
+      ids.push(id);
+    }
+    callback(null, ids);
   });
 };
 
@@ -261,28 +330,47 @@ const resolveUserId = (value, callback) => {
  * The posts filter, mirroring the widget's own wall filter (app.service.js getFilter): the main wall is an empty wall id,
  * any other wall is matched the way the widget matches it.
  */
-const postsFilter = ({ wallId, text, userId }) => {
+const postsFilter = ({ wallId, text, userIds }) => {
   const conditions = [];
   if (wallId === '') conditions.push({ '_buildfire.index.string1': { $eq: '' } });
   else if (wallId !== undefined) conditions.push({ '_buildfire.index.string1': { $regex: wallId, $options: 'i' } });
   if (text !== undefined) conditions.push({ '$json.text': encodeText(text) });
-  if (userId !== undefined) conditions.push({ '$json.userId': userId });
+  if (userIds !== undefined) conditions.push({ '$json.userId': { $in: userIds } });
   return conditions.length ? { $and: conditions } : null;
 };
 
 /**
- * The one post a caller named by its exact text, optionally narrowed by its author and wall. A text several posts share is refused rather than resolved to one of them: picking would mean deleting a post the caller did not mean.
+ * Every post matching a filter, a page of 50 at a time: a search returns at most 50 records, and the total it counts tells whether another page follows.
+ * @param {function(Error=, object[]=)} callback - (error, post records)
+ */
+const searchAllPosts = (filter, callback) => {
+  const records = [];
+  const loadPage = (page) => {
+    buildfire.publicData.search({ filter, page, pageSize: MAX_PAGE_SIZE, recordCount: true }, POSTS_TAG, (err, response) => {
+      if (err) return callback(err, undefined);
+      const found = ((response && response.result) || []).filter((record) => record && record.id);
+      found.forEach((record) => records.push(record));
+      const total = response && typeof response.totalRecord === 'number' ? response.totalRecord : records.length;
+      if (found.length && records.length < total) return loadPage(page + 1);
+      callback(null, records);
+    });
+  };
+  loadPage(0);
+};
+
+/**
+ * The one post a caller named by its exact text, optionally narrowed by its author and wall. A text several posts share is refused (conflict) rather than resolved to one of them: picking would mean deleting a post the caller did not mean.
  * @param {function(Error=, object=)} callback - (error, post record)
  */
-const resolvePost = ({ postText, userId, wallId }, callback) => {
-  const filter = postsFilter({ wallId, text: postText, userId });
+const resolvePost = ({ postText, userIds, wallId }, callback) => {
+  const filter = postsFilter({ wallId, text: postText, userIds });
   buildfire.publicData.search({ filter, page: 0, pageSize: MAX_PAGE_SIZE, recordCount: true }, POSTS_TAG, (err, response) => {
     if (err) return callback(err, undefined);
     const found = ((response && response.result) || []).filter((record) => record && record.id);
     const total = response && typeof response.totalRecord === 'number' ? response.totalRecord : found.length;
-    if (!found.length) return callback(new Error(`No post has the text "${postText}"`), undefined);
+    if (!found.length) return callback(contractError(CODES.NOT_FOUND, `No post has the text "${postText}"`), undefined);
     if (found.length > 1 || total > 1) {
-      return callback(new Error(`${Math.max(found.length, total)} posts have the text "${postText}"`), undefined);
+      return callback(contractError(CODES.CONFLICT, `${Math.max(found.length, total)} posts have the text "${postText}"`), undefined);
     }
     callback(null, found[0]);
   });
@@ -296,7 +384,7 @@ const requirePostById = (postId, callback) => {
   buildfire.publicData.getById(postId, POSTS_TAG, (err, record) => {
     if (err) return callback(err, undefined);
     if (!record || !record.id || !record.data || !Object.keys(record.data).length) {
-      return callback(new Error(`No post has the id "${postId}"`), undefined);
+      return callback(contractError(CODES.NOT_FOUND, `No post has the id "${postId}"`), undefined);
     }
     callback(null, record);
   });
@@ -354,7 +442,7 @@ const requireCommentById = (postId, commentId, callback) => {
   requirePostById(postId, (err, record) => {
     if (err) return callback(err, undefined);
     const comment = (Array.isArray(record.data.comments) ? record.data.comments : []).find((c) => c && c.commentId === commentId);
-    if (!comment) return callback(new Error(`The post "${postId}" has no comment with the id "${commentId}"`), undefined);
+    if (!comment) return callback(contractError(CODES.NOT_FOUND, `The post "${postId}" has no comment with the id "${commentId}"`), undefined);
     callback(null, comment);
   });
 };
@@ -370,7 +458,7 @@ const removeComment = (postId, target, callback) => {
     if (err) return callback(err, undefined);
     const comments = record && record.data && Array.isArray(record.data.comments) ? record.data.comments : [];
     const index = comments.findIndex(sameComment(target));
-    if (index < 0) return callback(new Error(`The comment is no longer on the post "${postId}"`), undefined);
+    if (index < 0) return callback(contractError(CODES.NOT_FOUND, `The comment is no longer on the post "${postId}"`), undefined);
     const comment = comments.splice(index, 1)[0];
     buildfire.publicData.update(record.id, record.data, POSTS_TAG, (updateErr) => {
       if (updateErr) return callback(updateErr, undefined);
@@ -391,22 +479,25 @@ const removeComment = (postId, target, callback) => {
  */
 const runBatch = ({ entries, plural, validate, keyOf, check, apply, idOf }, callback) => {
   if (!Array.isArray(entries) || entries.length < 1 || entries.length > MAX_PAGE_SIZE) {
-    return callback(new Error(`${plural} must be a list of 1 to ${MAX_PAGE_SIZE} entries`), undefined);
+    return callback(contractError(CODES.VALIDATION, `${plural} must be a list of 1 to ${MAX_PAGE_SIZE} entries`), undefined);
   }
   const invalid = entries.map((entry, index) => {
     const problem = entry && typeof entry === 'object' ? validate(entry) : 'not an entry';
     return problem ? `entry ${index}: ${problem}` : null;
   }).filter(Boolean);
-  if (invalid.length) return callback(new Error(`Invalid ${plural}: ${invalid.join('; ')}`), undefined);
+  if (invalid.length) return callback(contractError(CODES.VALIDATION, `Invalid ${plural}: ${invalid.join('; ')}`), undefined);
   if (new Set(entries.map(keyOf)).size !== entries.length) {
-    return callback(new Error(`The same entry is listed more than once in ${plural}`), undefined);
+    return callback(contractError(CODES.VALIDATION, `The same entry is listed more than once in ${plural}`), undefined);
   }
 
   const targets = [];
   const unknown = [];
+  let failure = null;
   let pending = entries.length;
   const applyAll = () => {
-    if (unknown.length) return callback(new Error(`Not found: ${unknown.join('; ')}`), undefined);
+    // a store's own error is passed on as it is; otherwise every entry that failed its check names a record nothing has
+    if (failure) return callback(failure, undefined);
+    if (unknown.length) return callback(contractError(CODES.NOT_FOUND, `Not found: ${unknown.join('; ')}`), undefined);
     const results = [];
     const applyNext = (index) => {
       if (index === entries.length) {
@@ -422,7 +513,8 @@ const runBatch = ({ entries, plural, validate, keyOf, check, apply, idOf }, call
   };
   entries.forEach((entry, index) => {
     check(entry, (err, target) => {
-      if (err) unknown.push(`entry ${index}: ${err.message || err}`);
+      if (err && err.code === CODES.NOT_FOUND) unknown.push(`entry ${index}: ${err.message}`);
+      else if (err) failure = failure || err;
       else targets[index] = target;
       pending -= 1;
       if (pending === 0) applyAll();
@@ -461,9 +553,12 @@ const toSettingsResult = (settings) => ({
   pinnedPost: settings.pinnedPost === undefined ? null : settings.pinnedPost,
 });
 
-// An action item as the action items component saves it: an object naming its kind of action.
-const isActionItem = (value) => !!value && typeof value === 'object' && !Array.isArray(value)
-  && typeof value.action === 'string' && !!value.action;
+// How the settings' action params are declared in plugin.contract.json; readList is given exactly these. Each holds one
+// action item, as the settings form's action items lists do (they refuse a second one).
+const SETTINGS_ACTIONS = {
+  chatFeatureAction: { name: 'chatFeatureAction', type: 'action', minValue: 0, maxValue: 1, dialogOptions: { showIcon: false, imgLibOptions: { showIcons: false }, showTitle: false, hideActionText: false, allowNoAction: true, removePurchase: false, removePushNotifications: false } },
+  actionItem: { name: 'actionItem', type: 'action', minValue: 0, maxValue: 1, dialogOptions: { showIcon: true, imgLibOptions: { showIcons: true }, showTitle: false, hideActionText: false, allowNoAction: true, removePurchase: false, removePushNotifications: false } }
+};
 
 /**
  * The labels document as the Languages tab builds it before saving. Mirrors widget/assets/js/shared/strings.js (the Strings service: every label's defaultValue, then the saved values) and, for the older single-screen format, the migration in control/languages/controllers/languages.js loadLanguage (a saved value moves to the label with the same original text).
@@ -525,21 +620,23 @@ widgetContract = {
   },
 
   /**
-   * hosts: widgetBackground, controlBackground, headlessSdk. Lists posts newest first (index date1, as the control panel's content list sorts them), with their comments, narrowed by wall, exact text and author. Uses only buildfire.publicData (and buildfire.auth to resolve an email), which behave the same in both frames and on the server; it only reads, so nothing needs watching: Background in both frames. A function rather than a declarative search because it resolves an author's email, encodes the text the way the widget stores it, and leaves the user tokens the widget stores with each post out of the result. Covers the control panel's posts list and its CSV export, whose rows are these posts and their comments.
-   * @param {{ wallId?: string, text?: string, userId?: string, page?: number, pageSize?: number }} options
+   * hosts: widgetBackground, controlBackground, headlessSdk. Lists posts newest first (index date1, as the control panel's content list sorts them), with their comments, narrowed by wall, exact text and authors (any of the people given, each by id or email). Uses only buildfire.publicData (and buildfire.auth to resolve an email), which behave the same in both frames and on the server; it only reads, so nothing needs watching: Background in both frames. A function rather than a declarative search because it resolves an author's email, encodes the text the way the widget stores it, and leaves the user tokens the widget stores with each post out of the result. Covers the control panel's posts list and its CSV export, whose rows are these posts and their comments.
+   * @param {{ wallId?: string, text?: string, userId?: string[]|string, page?: number, pageSize?: number }} options
    * @param {function(Error=, object=)} callback - (error, { posts, total, page, hasMore })
    */
   searchPosts(options, callback) {
     if (!requireStringParams(options, [], callback)) return;
-    const problem = checkOptional(options, { texts: ['wallId', 'text'], users: ['userId'] });
-    if (problem) return callback(new Error(problem), undefined);
+    const problem = checkOptional(options, { texts: ['wallId', 'text'] });
+    if (problem) return callback(contractError(CODES.VALIDATION, problem), undefined);
+    const users = readList(options.userId, POSTED_BY);
+    if (users.error) return callback(contractError(CODES.VALIDATION, users.error), undefined);
     const { page, pageSize, error } = readPaging(options, 20);
-    if (error) return callback(new Error(error), undefined);
+    if (error) return callback(contractError(CODES.VALIDATION, error), undefined);
 
-    resolveUserId(options.userId, (userErr, userId) => {
+    resolveUserIds(users.list, (userErr, userIds) => {
       if (userErr) return callback(userErr, undefined);
       const searchOptions = { sort: { '_buildfire.index.date1': -1 }, page, pageSize, recordCount: true };
-      const filter = postsFilter({ wallId: options.wallId, text: options.text, userId });
+      const filter = postsFilter({ wallId: options.wallId, text: options.text, userIds });
       if (filter) searchOptions.filter = filter;
       buildfire.publicData.search(searchOptions, POSTS_TAG, (err, response) => {
         if (err) return callback(err, undefined);
@@ -552,17 +649,19 @@ widgetContract = {
 
   /**
    * hosts: controlBackground, headlessSdk. usage: basic; its advanced alternative is deletePostAdvanced. Deletes one post, named by its exact text (narrowed by author and wall when given), the way the control panel's Delete Post does, via removePost. Uses buildfire.publicData, buildfire.appData and buildfire.auth, which behave the same in the control panel and on the server; the refresh message to the widget is skipped where messaging does not exist. No widget host: app users can delete only their own posts, which is acting as them, so moderating the wall stays with the owner. Background: removing a post publishes nothing and contacts no one; the dangerous flag makes the owner confirm.
-   * @param {{ postText: string, userId?: string, wallId?: string }} options
+   * @param {{ postText: string, userId?: string[]|string, wallId?: string }} options
    * @param {function(Error=, object=)} callback - (error, { id, status })
    */
   deletePost(options, callback) {
     if (!requireStringParams(options, ['postText'], callback)) return;
-    const problem = checkOptional(options, { texts: ['wallId'], users: ['userId'] });
-    if (problem) return callback(new Error(problem), undefined);
+    const problem = checkOptional(options, { texts: ['wallId'] });
+    if (problem) return callback(contractError(CODES.VALIDATION, problem), undefined);
+    const users = readList(options.userId, ONE_AUTHOR);
+    if (users.error) return callback(contractError(CODES.VALIDATION, users.error), undefined);
 
-    resolveUserId(options.userId, (userErr, userId) => {
+    resolveUserIds(users.list, (userErr, userIds) => {
       if (userErr) return callback(userErr, undefined);
-      resolvePost({ postText: options.postText, userId, wallId: options.wallId }, (err, record) => {
+      resolvePost({ postText: options.postText, userIds, wallId: options.wallId }, (err, record) => {
         if (err) return callback(err, undefined);
         removePost(record, callback);
       });
@@ -601,34 +700,31 @@ widgetContract = {
   },
 
   /**
-   * hosts: controlBackground, headlessSdk. usage: basic; its advanced alternative is deleteCommentAdvanced. Deletes one comment, named by its exact text (narrowed by its post's text and its author when given), the way the control panel's Delete Comment does, via removeComment. Finding it is a search over the posts holding a comment with that text; a text several comments share is refused, saying how many. Same host reasoning as deletePost.
-   * @param {{ commentText: string, postText?: string, userId?: string }} options
+   * hosts: controlBackground, headlessSdk. usage: basic; its advanced alternative is deleteCommentAdvanced. Deletes one comment, named by its exact text (narrowed by its post's text and its author when given), the way the control panel's Delete Comment does, via removeComment. Finding it is a search over every post holding a comment with that text, a page of 50 at a time (searchAllPosts); a text several comments share is refused (conflict), saying how many. Same host reasoning as deletePost.
+   * @param {{ commentText: string, postText?: string, userId?: string[]|string }} options
    * @param {function(Error=, object=)} callback - (error, { commentId, postId, status })
    */
   deleteComment(options, callback) {
     if (!requireStringParams(options, ['commentText'], callback)) return;
-    const problem = checkOptional(options, { texts: ['postText'], users: ['userId'] });
-    if (problem) return callback(new Error(problem), undefined);
+    const problem = checkOptional(options, { texts: ['postText'] });
+    if (problem) return callback(contractError(CODES.VALIDATION, problem), undefined);
+    const users = readList(options.userId, ONE_AUTHOR);
+    if (users.error) return callback(contractError(CODES.VALIDATION, users.error), undefined);
 
-    resolveUserId(options.userId, (userErr, userId) => {
+    resolveUserIds(users.list, (userErr, userIds) => {
       if (userErr) return callback(userErr, undefined);
       const encoded = encodeText(options.commentText);
       const conditions = [{ '$json.comments.comment': encoded }];
       if (options.postText !== undefined) conditions.push({ '$json.text': encodeText(options.postText) });
-      buildfire.publicData.search({ filter: { $and: conditions }, page: 0, pageSize: MAX_PAGE_SIZE, recordCount: true }, POSTS_TAG, (err, response) => {
+      searchAllPosts({ $and: conditions }, (err, records) => {
         if (err) return callback(err, undefined);
-        const records = ((response && response.result) || []).filter((record) => record && record.id);
-        const total = response && typeof response.totalRecord === 'number' ? response.totalRecord : records.length;
         const matches = [];
         records.forEach((record) => (Array.isArray(record.data.comments) ? record.data.comments : []).forEach((comment) => {
-          if (comment && comment.comment === encoded && (userId === undefined || comment.userId === userId)) matches.push({ record, comment });
+          if (comment && comment.comment === encoded && (userIds === undefined || userIds.indexOf(comment.userId) >= 0)) matches.push({ record, comment });
         }));
-        if (total > records.length) {
-          return callback(new Error(`More than ${records.length} posts have a comment with the text "${options.commentText}"`), undefined);
-        }
-        if (!matches.length) return callback(new Error(`No comment has the text "${options.commentText}"`), undefined);
+        if (!matches.length) return callback(contractError(CODES.NOT_FOUND, `No comment has the text "${options.commentText}"`), undefined);
         if (matches.length > 1) {
-          return callback(new Error(`${matches.length} comments have the text "${options.commentText}"`), undefined);
+          return callback(contractError(CODES.CONFLICT, `${matches.length} comments have the text "${options.commentText}"`), undefined);
         }
         removeComment(matches[0].record.id, matches[0].comment, callback);
       });
@@ -678,9 +774,9 @@ widgetContract = {
   searchMembers(options, callback) {
     if (!requireStringParams(options, [], callback)) return;
     const problem = checkOptional(options, { texts: ['wallId', 'name'] });
-    if (problem) return callback(new Error(problem), undefined);
+    if (problem) return callback(contractError(CODES.VALIDATION, problem), undefined);
     const { page, pageSize, error } = readPaging(options, MAX_PAGE_SIZE);
-    if (error) return callback(new Error(error), undefined);
+    if (error) return callback(contractError(CODES.VALIDATION, error), undefined);
 
     const filter = { '_buildfire.index.string1': options.wallId || '', '_buildfire.index.number1': 0 };
     if (options.name) {
@@ -722,24 +818,34 @@ widgetContract = {
 
   /**
    * hosts: controlBackground, headlessSdk. Changes only the settings passed, the way the Settings tab saves them (mainSettingsCtrl.js save): reads the document, applies the form's defaults, merges, turns an action-item chat feature with no action item back to the default as the form does, and saves the whole document with datastore.save. The widget refreshes itself from the datastore, as it does after the tab saves. Clearing an action item removes its key, as the action items list's delete does; the pinned post, edited on the Content tab, is stored as passed. Who may post, chat or see profiles are access settings and are not offered. Uses only buildfire.datastore, the same in the control panel and on the server. No widget host: app users must not change the owner's configuration. Background: it changes configuration and contacts no one.
-   * @param {{ allowAutoSubscribe?: boolean, disableFollowLeaveGroup?: boolean, showMembers?: boolean, allowCommunityFeedFollow?: boolean, chatFeature?: string, chatFeatureAction?: object|null, actionItem?: object|null, pinnedPost?: string|null }} options
+   * @param {{ allowAutoSubscribe?: boolean, disableFollowLeaveGroup?: boolean, showMembers?: boolean, allowCommunityFeedFollow?: boolean, chatFeature?: string, chatFeatureAction?: object[]|object|null, actionItem?: object[]|object|null, pinnedPost?: string|null }} options
    * @param {function(Error=, object=)} callback - (error, settings)
    */
   updateSettings(options, callback) {
     if (!requireStringParams(options, [], callback)) return;
     const toggles = ['allowAutoSubscribe', 'disableFollowLeaveGroup', 'showMembers', 'allowCommunityFeedFollow'];
     const badToggle = toggles.find((name) => options[name] !== undefined && typeof options[name] !== 'boolean');
-    if (badToggle) return callback(new Error(`${badToggle} must be true or false`), undefined);
+    if (badToggle) return callback(contractError(CODES.VALIDATION, `${badToggle} must be true or false`), undefined);
     if (options.chatFeature !== undefined && ['default', 'actionItem'].indexOf(options.chatFeature) < 0) {
-      return callback(new Error('chatFeature must be one of: default, actionItem'), undefined);
+      return callback(contractError(CODES.VALIDATION, 'chatFeature must be one of: default, actionItem'), undefined);
     }
-    const badAction = ['chatFeatureAction', 'actionItem'].find((name) => options[name] !== undefined && options[name] !== null && !isActionItem(options[name]));
-    if (badAction) return callback(new Error(`${badAction} must be an action item, with its kind of action, or empty`), undefined);
+    // Left out keeps the action item; null or an empty list removes it; otherwise the one action item given is stored as is.
+    const actions = {};
+    for (const name of Object.keys(SETTINGS_ACTIONS)) {
+      if (options[name] === undefined) continue;
+      if (options[name] === null) {
+        actions[name] = null;
+        continue;
+      }
+      const { list, error } = readList(options[name], SETTINGS_ACTIONS[name]);
+      if (error) return callback(contractError(CODES.VALIDATION, error), undefined);
+      actions[name] = list.length ? list[0] : null;
+    }
     if (options.pinnedPost !== undefined && options.pinnedPost !== null && typeof options.pinnedPost !== 'string') {
-      return callback(new Error('pinnedPost must be formatted text, or empty'), undefined);
+      return callback(contractError(CODES.VALIDATION, 'pinnedPost must be formatted text, or empty'), undefined);
     }
     const given = toggles.concat(['chatFeature', 'chatFeatureAction', 'actionItem', 'pinnedPost']).filter((name) => options[name] !== undefined);
-    if (!given.length) return callback(new Error('Pass at least one setting to change'), undefined);
+    if (!given.length) return callback(contractError(CODES.VALIDATION, 'Pass at least one setting to change'), undefined);
 
     buildfire.datastore.get(SETTINGS_TAG, (err, record) => {
       if (err) return callback(err, undefined);
@@ -751,10 +857,10 @@ widgetContract = {
         if (options[name] !== undefined) settings[name] = options[name];
       });
       if (options.chatFeature !== undefined) settings.chatFeature.value = options.chatFeature;
-      if (options.chatFeatureAction === null) delete settings.chatFeature.actionItem;
-      else if (options.chatFeatureAction !== undefined) settings.chatFeature.actionItem = options.chatFeatureAction;
-      if (options.actionItem === null) delete settings.actionItem;
-      else if (options.actionItem !== undefined) settings.actionItem = options.actionItem;
+      if (actions.chatFeatureAction === null) delete settings.chatFeature.actionItem;
+      else if (actions.chatFeatureAction !== undefined) settings.chatFeature.actionItem = actions.chatFeatureAction;
+      if (actions.actionItem === null) delete settings.actionItem;
+      else if (actions.actionItem !== undefined) settings.actionItem = actions.actionItem;
       if (options.pinnedPost !== undefined) settings.pinnedPost = options.pinnedPost;
       // The form never saves an action-item chat feature without its action item.
       if (settings.chatFeature.value === 'actionItem' && !settings.chatFeature.actionItem) settings.chatFeature.value = 'default';
@@ -795,8 +901,8 @@ widgetContract = {
       else if (value !== null && value.length > label.maxLength) problems.push(`${label.key} must be at most ${label.maxLength} characters`);
       else changes.push({ section: section.key, key: label.key, value });
     }));
-    if (problems.length) return callback(new Error(problems.join('; ')), undefined);
-    if (!changes.length) return callback(new Error('Pass at least one label to change'), undefined);
+    if (problems.length) return callback(contractError(CODES.VALIDATION, problems.join('; ')), undefined);
+    if (!changes.length) return callback(contractError(CODES.VALIDATION, 'Pass at least one label to change'), undefined);
 
     buildfire.datastore.get(LABELS_TAG, (err, record) => {
       if (err) return callback(err, undefined);
